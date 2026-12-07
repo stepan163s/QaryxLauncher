@@ -2,6 +2,16 @@
 
 Лаунчер для Android TV с управлением пультом, стеклянным доком, папками и Top Shelf. Top Shelf показывает карточки из Android TV Provider, когда приложение публикует данные и ссылки на материалы. Для YouTube используется статичный баннер.
 
+## Скриншоты
+
+Кадры с телевизора на Android TV 9.
+
+![Главный экран Qaryx со стеклянным доком и баннером YouTube](docs/screenshots/home.webp)
+
+![Top Shelf с рекомендациями КИОН](docs/screenshots/top-shelf.webp)
+
+![Пункт управления Qaryx поверх главного экрана](docs/screenshots/control-center.webp)
+
 ## Совместимость и сборка
 
 Требуются Android 8.0 (API 26) или новее и OpenGL ES 2.0. Сборка ориентирована на Android TV и управление пультом.
