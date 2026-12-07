@@ -1,0 +1,55 @@
+<resources>
+    <string-array name="settings_menu">
+        <item>Основные||1</item>
+        <item>Учетные записи||2</item>
+        <item>Видео и аудио||3</item>
+        <item>Заставка||4</item>
+        <item>Пульты и устройства||7</item>
+        <item>Универсальный доступ||8</item>
+        <item>Приложения||9</item>
+        <item>Сеть||10</item>
+        <item>Система||11</item>
+    </string-array>
+    <string-array name="settings_general">
+        <item>Главный экран||-18</item>
+    </string-array>
+    <string-array name="settings_accounts">
+        <item>Учетные записи Android TV||-20</item>
+    </string-array>
+    <string-array name="settings_video_audio">
+        <item>#Видео</item>
+        <item>Яркость экрана||22</item>
+        <item>Экран и изображение||-12</item>
+        <item>#Аудио</item>
+        <item>Настройки звука||-13</item>
+    </string-array>
+    <string-array name="settings_screensaver">
+        <item>Настройки заставки Android TV||-19</item>
+    </string-array>
+    <string-array name="settings_remotes">
+        <item>Bluetooth и устройства||-11</item>
+    </string-array>
+    <string-array name="settings_accessibility">
+        <item>Специальные возможности Android TV||-15</item>
+    </string-array>
+    <string-array name="settings_apps">
+        <item>Управление приложениями Android TV||-14</item>
+    </string-array>
+    <string-array name="settings_network">
+        <item>Настройки Wi-Fi и сети Android TV||-10</item>
+    </string-array>
+    <string-array name="settings_system">
+        <item>Системные настройки Android TV||-16</item>
+        <item>Об этом устройстве||-17</item>
+    </string-array>
+    <string-array name="control_center_items">
+        <item>Wi‑Fi</item>
+        <item>Bluetooth</item>
+        <item>Аудио</item>
+        <item>Таймер\nсна</item>
+        <item>Тёмная тема</item>
+        <item>Универсальный доступ</item>
+        <item>Аккаунты</item>
+        <item>Поиск</item>
+    </string-array>
+</resources>

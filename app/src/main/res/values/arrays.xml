@@ -1,0 +1,55 @@
+<resources>
+    <string-array name="settings_menu">
+        <item>General||1</item>
+        <item>Accounts||2</item>
+        <item>Video and Audio||3</item>
+        <item>Screensaver||4</item>
+        <item>Remotes and Devices||7</item>
+        <item>Accessibility||8</item>
+        <item>Apps||9</item>
+        <item>Network||10</item>
+        <item>System||11</item>
+    </string-array>
+    <string-array name="settings_general">
+        <item>Home Screen||-18</item>
+    </string-array>
+    <string-array name="settings_accounts">
+        <item>Android TV Accounts||-20</item>
+    </string-array>
+    <string-array name="settings_video_audio">
+        <item>#Video</item>
+        <item>Screen Brightness||22</item>
+        <item>Display and Picture||-12</item>
+        <item>#Audio</item>
+        <item>Sound Settings||-13</item>
+    </string-array>
+    <string-array name="settings_screensaver">
+        <item>Android TV Screensaver Settings||-19</item>
+    </string-array>
+    <string-array name="settings_remotes">
+        <item>Bluetooth and Devices||-11</item>
+    </string-array>
+    <string-array name="settings_accessibility">
+        <item>Android TV Accessibility Settings||-15</item>
+    </string-array>
+    <string-array name="settings_apps">
+        <item>Manage Android TV Apps||-14</item>
+    </string-array>
+    <string-array name="settings_network">
+        <item>Android TV Network Settings||-10</item>
+    </string-array>
+    <string-array name="settings_system">
+        <item>Android TV System Settings||-16</item>
+        <item>About This Device||-17</item>
+    </string-array>
+    <string-array name="control_center_items">
+        <item>Wi‑Fi</item>
+        <item>Bluetooth</item>
+        <item>Audio</item>
+        <item>Sleep\nTimer</item>
+        <item>Dark Theme</item>
+        <item>Accessibility</item>
+        <item>Accounts</item>
+        <item>Search</item>
+    </string-array>
+</resources>
