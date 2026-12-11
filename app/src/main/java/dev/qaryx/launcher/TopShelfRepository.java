@@ -264,13 +264,12 @@ final class TopShelfRepository {
                 Uri posterUri = poster == null || poster.isEmpty() ? null : Uri.parse(poster);
                 String description = descriptionColumn < 0 ? null : cursor.getString(descriptionColumn);
                 long engagement = engagementColumn < 0 ? 0L : cursor.getLong(engagementColumn);
-                cards.add(new Card(title, description, posterUri, intent, packageName, engagement,
+                StableTop.add(cards, 12, card -> card.lastEngagement, new Card(title, description, posterUri, intent, packageName, engagement,
                         artRatio(cursor, thumbnail, posterRatioColumn, thumbnailRatioColumn)));
             }
             for (Map.Entry<String, List<Card>> entry : cardsByPackage.entrySet()) {
                 List<Card> cards = entry.getValue();
-                cards.sort((left, right) -> Long.compare(right.lastEngagement, left.lastEngagement));
-                addSection(result, entry.getKey(), new Section("", cards.subList(0, Math.min(12, cards.size())), true));
+                addSection(result, entry.getKey(), new Section("", cards, true));
             }
         } catch (RuntimeException unavailable) {
             trace("Watch Next query rejected: " + unavailable.getClass().getSimpleName());

@@ -372,7 +372,7 @@ final class ControlCenterDialog {
                     .setMessage(current ? R.string.radio_on : R.string.radio_off)
                     .setPositiveButton(current ? R.string.radio_disable : R.string.radio_enable, (dialog, button) -> {
                         try {
-                            if (change.test(!enabled.getAsBoolean())) return;
+                            if (RadioTarget.apply(!current, enabled, change)) return;
                         } catch (SecurityException unavailable) {
                             // Fall back to the device's network or accessory screen.
                         }

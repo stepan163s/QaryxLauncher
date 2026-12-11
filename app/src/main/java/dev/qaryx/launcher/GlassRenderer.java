@@ -126,13 +126,15 @@ final class GlassRenderer {
         final Rect region;
         final List<Rect> controls;
         final Runnable presented;
+        final DockFrame frame;
 
-        Geometry(int width, int height, Rect region, List<Rect> controls, Runnable presented) {
+        Geometry(int width, int height, Rect region, List<Rect> controls, Runnable presented, DockFrame frame) {
             this.width = width;
             this.height = height;
             this.region = region;
             this.controls = controls;
             this.presented = presented;
+            this.frame = frame;
         }
     }
 
@@ -141,6 +143,10 @@ final class GlassRenderer {
         volatile Geometry geometry;
         EGLSurface surface = EGL14.EGL_NO_SURFACE;
         SurfaceTexture texture;
+        SurfaceTexture activeTexture;  // UI thread.
+        SurfaceTexture updatedTexture; // UI thread, after a buffer was latched.
+        volatile SurfaceTexture swappedTexture;
+        java.util.function.Consumer<Boolean> readiness;
         Geometry submitted;
 
         Slot(int mask) {
@@ -157,21 +163,25 @@ final class GlassRenderer {
         renderHandler = new Handler(renderThread.getLooper());
     }
 
-    TextureView createDockTexture(Context owner) {
-        return createTexture(owner, dock);
+    TextureView createDockTexture(Context owner, java.util.function.Consumer<Boolean> readiness) {
+        return createTexture(owner, dock, readiness);
     }
 
     TextureView createControlTexture(Context owner) {
-        return createTexture(owner, controls);
+        return createTexture(owner, controls, null);
     }
 
-    private TextureView createTexture(Context owner, Slot slot) {
+    private TextureView createTexture(Context owner, Slot slot, java.util.function.Consumer<Boolean> readiness) {
+        slot.readiness = readiness;
         TextureView view = new TextureView(owner);
         view.setOpaque(false);
         view.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture texture, int width, int height) {
                 if (closed || failed) return;
+                slot.updatedTexture = null;
+                slot.activeTexture = texture;
+                if (readiness != null) readiness.accept(false);
                 renderHandler.post(() -> {
                     if (closed || failed) return;
                     try {
@@ -195,6 +205,14 @@ final class GlassRenderer {
             }
 
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
+                if (slot.activeTexture == texture) {
+                    slot.activeTexture = null;
+                    slot.updatedTexture = null;
+                    if (readiness != null) {
+                        cancelDockFrame();
+                        readiness.accept(false);
+                    }
+                }
                 if (closed) return true;
                 boolean queued = renderHandler.post(() -> {
                     if (slot.texture == texture) destroySurface(slot);
@@ -204,22 +222,39 @@ final class GlassRenderer {
             }
 
             @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {
-                // Buffer updates are composited by the View renderer with the application tiles.
+                if (readiness == null || texture != slot.activeTexture) return;
+                slot.updatedTexture = texture;
+                confirmDockBuffer(texture);
             }
         });
         return view;
     }
 
-    void setDockBounds(int screenWidth, int screenHeight, Rect area, Runnable presented) {
+    private void confirmDockBuffer(SurfaceTexture texture) {
+        if (!closed && !failed && dock.activeTexture == texture && dock.updatedTexture == texture
+                && dock.swappedTexture == texture) dock.readiness.accept(true);
+    }
+
+    void setDockBounds(int screenWidth, int screenHeight, Rect area) {
         Geometry previous = dock.geometry;
-        if (presented == null && previous != null && previous.width == screenWidth && previous.height == screenHeight
+        if (previous != null && previous.width == screenWidth && previous.height == screenHeight
                 && previous.region.equals(area)) return;
-        dock.geometry = new Geometry(screenWidth, screenHeight, area, java.util.Collections.emptyList(), presented);
+        cancelDockFrame();
+        dock.geometry = new Geometry(screenWidth, screenHeight, area, java.util.Collections.emptyList(), null, new DockFrame());
+        if (failed || closed) {
+            dock.geometry.frame.finish(DockFrame.Outcome.SKIPPED);
+            return;
+        }
         requestFrame(DOCK);
     }
 
+    void cancelDockFrame() {
+        Geometry geometry = dock.geometry;
+        if (geometry != null) geometry.frame.finish(DockFrame.Outcome.CANCELLED);
+    }
+
     void setControlBounds(int screenWidth, int screenHeight, Rect area, List<Rect> tiles, Runnable presented) {
-        controls.geometry = new Geometry(screenWidth, screenHeight, area, tiles, presented);
+        controls.geometry = new Geometry(screenWidth, screenHeight, area, tiles, presented, null);
         requestFrame(CONTROLS);
     }
 
@@ -340,16 +375,19 @@ final class GlassRenderer {
 
     private void drawTarget(Slot slot) throws IOException {
         Geometry geometry = slot.geometry;
-        if (geometry == null || slot.surface == EGL14.EGL_NO_SURFACE
-                || geometry.width == 0 || geometry.height == 0 || geometry.region.isEmpty()) return;
+        if (geometry == null) return;
+        if (slot.surface == EGL14.EGL_NO_SURFACE
+                || geometry.width == 0 || geometry.height == 0 || geometry.region.isEmpty()) {
+            if (slot == dock) geometry.frame.finish(DockFrame.Outcome.SKIPPED);
+            return;
+        }
         if (geometry.region.bottom <= 0 || geometry.region.top >= geometry.height) {
-            reportPresented(slot, geometry);
+            if (slot == dock) geometry.frame.finish(DockFrame.Outcome.SKIPPED);
             return;
         }
         if (currentSurface != slot.surface) {
             if (!EGL14.eglMakeCurrent(display, slot.surface, slot.surface, eglContext)) {
                 int error = EGL14.eglGetError();
-                if (error == EGL14.EGL_BAD_SURFACE || error == EGL14.EGL_BAD_NATIVE_WINDOW) return;
                 throw new IllegalStateException("make current (EGL 0x" + Integer.toHexString(error) + ")");
             }
             currentSurface = slot.surface;
@@ -381,7 +419,16 @@ final class GlassRenderer {
                 drawLens(tile.centerX(), screenHeight - tile.centerY(), tile.width(), tile.height(), true);
             }
         }
-        if (EGL14.eglSwapBuffers(display, slot.surface)) reportPresented(slot, geometry);
+        if (!EGL14.eglSwapBuffers(display, slot.surface)) throw eglFailure("swap buffers");
+        if (slot == dock) {
+            geometry.frame.finish(DockFrame.Outcome.PRESENTED);
+            SurfaceTexture texture = slot.texture;
+            if (slot.swappedTexture != texture) {
+                slot.swappedTexture = texture;
+                MAIN.post(() -> confirmDockBuffer(texture));
+            }
+        }
+        reportPresented(slot, geometry);
         if (pendingOpticsSave != null) {
             renderHandler.removeCallbacks(saveOpticsAfterIdle);
             renderHandler.postDelayed(saveOpticsAfterIdle, 950);
@@ -426,12 +473,15 @@ final class GlassRenderer {
         EGL14.eglDestroySurface(display, slot.surface);
         slot.surface = EGL14.EGL_NO_SURFACE;
         slot.texture = null;
+        slot.swappedTexture = null;
         slot.submitted = null;
     }
 
     private void fail(Exception unavailable) {
         if (failed || closed) return;
         failed = true;
+        Geometry geometry = dock.geometry;
+        if (geometry != null) geometry.frame.finish(DockFrame.Outcome.SKIPPED);
         android.util.Log.e("QaryxGlass", "Renderer unavailable", unavailable);
         MAIN.post(onSetupFailure);
     }
@@ -439,6 +489,7 @@ final class GlassRenderer {
     void release() {
         if (closed) return;
         closed = true;
+        cancelDockFrame();
         renderHandler.post(this::releaseEgl);
     }
 

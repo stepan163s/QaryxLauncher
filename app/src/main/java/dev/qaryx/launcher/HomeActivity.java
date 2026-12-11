@@ -74,6 +74,48 @@ public final class HomeActivity extends Activity {
     private static final int REQUEST_TV_LISTINGS = 7301;
 
     private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService artworkWorker = Executors.newFixedThreadPool(2);
+    private final Map<AppCatalog.Entry, Set<Tile>> artworkTargets = new HashMap<>();
+
+    private void requestArtwork(AppCatalog.Entry item, Tile tile) {
+        if (item.artworkLoaded || closed) return;
+        Set<Tile> waiting = artworkTargets.get(item);
+        if (waiting != null) {
+            waiting.add(tile);
+            return;
+        }
+        Set<Tile> targets = new HashSet<>();
+        targets.add(tile);
+        artworkTargets.put(item, targets);
+        artworkWorker.execute(() -> {
+            Drawable icon;
+            Drawable banner;
+            try {
+                icon = item.info.loadIcon(getPackageManager());
+                banner = item.info.activityInfo.loadBanner(getPackageManager());
+            } catch (RuntimeException unavailable) {
+                android.util.Log.w("QaryxHome", "Artwork unavailable for " + item.key, unavailable);
+                runOnUiThread(() -> {
+                    if (artworkTargets.get(item) == targets) artworkTargets.remove(item);
+                });
+                return;
+            }
+            runOnUiThread(() -> {
+                if (closed || artworkTargets.get(item) != targets) return;
+                artworkTargets.remove(item);
+                item.icon = icon;
+                item.banner = banner;
+                item.artworkLoaded = true;
+                for (Tile target : targets) {
+                    if (target.entry == item || (target.boundGroup != null && target.boundGroup.members.contains(item.key))) {
+                        target.bind(target.entry, target.boundGroup);
+                    }
+                }
+                if (preview == item) heroTitle.setPreview(item.label, item.icon);
+            });
+        });
+    }
+
     private final ExecutorService topShelfWorker = Executors.newSingleThreadExecutor();
     private final Map<String, TopShelfRepository.Shelf> topShelfCache = new HashMap<>();
     private final List<AppCatalog.Entry> apps = new ArrayList<>();
@@ -133,13 +175,11 @@ public final class HomeActivity extends Activity {
     private ControlCenterDialog controlCenter;
     private GridView grid;
     private FrameLayout gridContent;
-    private ScrollView libraryScroll;
     private ScrollView homeScroll;
     private ValueAnimator homeScrollMotion;
     private int homeScrollTarget;
-    private int desiredScrollY;
-    private int scrollGeneration;
-    private boolean scrollFrameInFlight;
+
+
     private int libraryViewportHeight;
     private Tile libraryDockOrigin;
     private int libraryOriginColumn = -1;
@@ -165,7 +205,7 @@ public final class HomeActivity extends Activity {
     private int activeDockTileHeight;
     private int activeDockTileGap;
     private int loadGeneration;
-    private int topShelfGeneration;
+    private final RefreshGate shelfReads = new RefreshGate();
     private long lastTopShelfLoadAt;
     private boolean topShelfPermissionRequested;
     private boolean refreshTopShelfOnReturn;
@@ -224,6 +264,7 @@ public final class HomeActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        android.util.Log.i("QaryxHome", "Activity created " + System.identityHashCode(this));
         UiModeManager mode = getSystemService(UiModeManager.class);
         television = mode.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
         if (television) getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
@@ -263,7 +304,7 @@ public final class HomeActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
-        if (requestCode == REQUEST_TV_LISTINGS && results.length > 0
+        if (isStarted && requestCode == REQUEST_TV_LISTINGS && results.length > 0
                 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             observeTopShelfProvider();
             loadTopShelfData(true);
@@ -299,11 +340,16 @@ public final class HomeActivity extends Activity {
         long now = android.os.SystemClock.elapsedRealtime();
         if (!force && lastTopShelfLoadAt != 0 && now - lastTopShelfLoadAt < 5000) return;
         lastTopShelfLoadAt = now;
-        int generation = ++topShelfGeneration;
+        if (!isStarted || !shelfReads.request()) return;
         topShelfWorker.execute(() -> {
             Map<String, TopShelfRepository.Shelf> result = TopShelfRepository.load(this);
             runOnUiThread(() -> {
-                if (closed || generation != topShelfGeneration) return;
+                boolean repeat = shelfReads.finish();
+                if (closed || !isStarted) return;
+                if (repeat) {
+                    loadTopShelfData(true);
+                    return;
+                }
                 boolean cardsHadFocus = topShelfCards.hasFocus();
                 for (Map.Entry<String, TopShelfRepository.Shelf> entry : result.entrySet()) {
                     TopShelfRepository.Shelf previous = topShelfCache.get(entry.getKey());
@@ -460,27 +506,17 @@ public final class HomeActivity extends Activity {
         dock.setGravity(Gravity.CENTER);
         dock.setClipChildren(false);
         dock.setClipToPadding(false);
-        GradientDrawable startingRim = round(Color.TRANSPARENT, 30);
-        startingRim.setStroke(dp(1), 0x259FC4CC);
-        dock.setBackground(startingRim);
-        dock.setVisibility(View.GONE);
+        dock.setBackground(simpleDockBackground());
+        dock.setVisibility(View.VISIBLE);
         LinearLayout.LayoutParams dockLayout = new LinearLayout.LayoutParams(-1,
                 wide ? dp(config.screenHeightDp * .212f) : tileHeight + dp(28));
         dockHost = new FrameLayout(this);
         dockHost.setClipChildren(false);
-        dockHost.setVisibility(View.GONE);
+        dockHost.setVisibility(View.VISIBLE);
         dockHost.addView(dock, matchFrame());
         if (!wide) page.addView(dockHost, dockLayout);
 
         FrameLayout library = new FrameLayout(this);
-        if (!wide) {
-            libraryScroll = new ScrollView(this);
-            libraryScroll.setFillViewport(false);
-            libraryScroll.setVerticalScrollBarEnabled(false);
-            libraryScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-            libraryScroll.setClipChildren(false);
-            libraryScroll.setClipToPadding(false);
-        }
         grid = new GridView(this);
         grid.setNumColumns(columns);
         grid.setStretchMode(wide ? GridView.NO_STRETCH : GridView.STRETCH_COLUMN_WIDTH);
@@ -514,12 +550,7 @@ public final class HomeActivity extends Activity {
         empty.setText(R.string.loading);
         gridContent = new FrameLayout(this);
         gridContent.addView(grid, new FrameLayout.LayoutParams(-1, -2));
-        if (wide) {
-            library.addView(gridContent, new FrameLayout.LayoutParams(-1, -2));
-        } else {
-            libraryScroll.addView(gridContent, new ScrollView.LayoutParams(-1, -2));
-            library.addView(libraryScroll, matchFrame());
-        }
+        library.addView(gridContent, new FrameLayout.LayoutParams(-1, -2));
         library.addView(empty, matchFrame());
         int libraryTileHeight = television ? tileHeight : tileHeight + dp(23);
         int expandedHeight = libraryTileHeight + dp(29);
@@ -548,13 +579,9 @@ public final class HomeActivity extends Activity {
     }
 
     private void updateGlassBounds() {
-        if (scrollFrameInFlight) return;
         if (glassRenderer == null || glassFailed || dockHost.getVisibility() != View.VISIBLE
                 || dockHost.getWidth() == 0) return;
-        glassRenderer.setDockBounds(rootView.getWidth(), rootView.getHeight(), dockArea(), glassDrawn ? null : () -> {
-            glassDrawn = true;
-            dock.setBackground(null);
-        });
+        glassRenderer.setDockBounds(rootView.getWidth(), rootView.getHeight(), dockArea());
     }
 
     private android.graphics.Rect dockArea() {
@@ -568,6 +595,7 @@ public final class HomeActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        android.util.Log.i("QaryxHome", "Activity started " + System.identityHashCode(this));
         isStarted = true;
         topShelfMode = TopShelfMode.read(preferences);
         darkShelf = preferences.getBoolean(DARK_SHELF, true);
@@ -593,8 +621,9 @@ public final class HomeActivity extends Activity {
         if (closed) return;
         initialHomeDrawn = true;
         reportFullyDrawn();
-        mainHandler.postDelayed(startInitialTopShelf, 400);
-        wallpaperView.postDelayed(this::attachGlassIfReady, 550);
+        android.util.Log.i("QaryxHome", "Catalog drawn, tiles interactive");
+        mainHandler.post(startInitialTopShelf);
+        wallpaperView.post(this::attachGlassIfReady);
     }
 
     private void attachGlassIfReady() {
@@ -602,16 +631,22 @@ public final class HomeActivity extends Activity {
         glassRenderer = new GlassRenderer(this, readyWallpaper, this::onGlassSetupFailure);
         readyWallpaper = null;
         glassRenderer.setBackdropColor(backdropColor);
-        dockGlass = glassRenderer.createDockTexture(this);
+        dockGlass = glassRenderer.createDockTexture(this, ready -> {
+            if (closed || glassFailed || glassDrawn == ready) return;
+            glassDrawn = ready;
+            dock.setBackground(ready ? null : simpleDockBackground());
+            android.util.Log.i("QaryxHome", "Dock surface ready=" + ready);
+        });
         dockHost.addView(dockGlass, 0, matchFrame());
         updateGlassBounds();
     }
 
     @Override protected void onStop() {
+        android.util.Log.i("QaryxHome", "Activity stopped " + System.identityHashCode(this));
         isStarted = false;
+        if (glassRenderer != null) glassRenderer.cancelDockFrame();
+        lastTopShelfLoadAt = 0;
         if (homeScrollMotion != null) homeScrollMotion.cancel();
-        scrollGeneration++;
-        scrollFrameInFlight = false;
         mainHandler.removeCallbacks(startInitialTopShelf);
         stopObservingTopShelfProvider();
         mainHandler.removeCallbacks(beginMovePress);
@@ -626,30 +661,15 @@ public final class HomeActivity extends Activity {
     private void loadApps(boolean reloadAssets) {
         Set<String> invalidated = new HashSet<>(changedPackages);
         changedPackages.clear();
-        Set<String> onDock = new HashSet<>(dockOrder);
-        Set<String> grouped = new HashSet<>();
-        for (AppFolders.Folder folder : appFolders.folders) {
-            if (folder.utilities) grouped.addAll(folder.members);
-        }
-        Set<String> seen = preferences.getStringSet("grouped_utilities", java.util.Collections.emptySet());
-        Set<String> ordered = new HashSet<>(libraryOrder);
-        Set<String> pinned = new HashSet<>(favorites);
         int generation = ++loadGeneration;
         catalogWorker.execute(() -> {
             android.content.pm.PackageManager pm = getPackageManager();
             List<AppCatalog.Entry> result = AppCatalog.load(pm, getPackageName(), television,
                     reloadAssets ? java.util.Collections.emptyList() : workerCatalog, invalidated);
             workerCatalog = result;
-            int utilityPreviews = 0;
-            for (AppCatalog.Entry entry : result) {
-                boolean autoGrouped = grouped.contains(entry.key) || (!seen.contains(entry.key)
-                        && !onDock.contains(entry.key) && !ordered.contains(entry.key)
-                        && !pinned.contains(entry.component.getPackageName())
-                        && !isMediaApp(entry) && isSystemUtility(entry));
-                if (!autoGrouped || utilityPreviews++ < 4) entry.loadArtwork(pm);
-            }
             runOnUiThread(() -> {
                 if (closed || generation != loadGeneration) return;
+                artworkTargets.clear();
                 catalog = result;
                 empty.setText(R.string.no_apps);
                 updateApps(null);
@@ -821,36 +841,11 @@ public final class HomeActivity extends Activity {
         int appFlags = entry.info.activityInfo.applicationInfo.flags;
         if ((appFlags & (android.content.pm.ApplicationInfo.FLAG_SYSTEM
                 | android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0) return true;
-        String label = entry.label.toLowerCase(java.util.Locale.ROOT);
-        if (pkg.startsWith("com.android.") || pkg.startsWith("com.google.android.")
-                || pkg.startsWith("com.google.") || pkg.startsWith("com.droidlogic.")) return true;
-        return pkg.contains("player") || pkg.contains("store") || pkg.contains("aptoide")
-                || pkg.contains("calendar")
-                || pkg.contains("contacts") || pkg.contains("aerialviews")
-                || label.contains("calendar") || label.contains("календар") || label.contains("contacts")
-                || label.contains("контакт") || label.contains("play store") || label.contains("app store")
-                || label.contains("магазин") || label.contains("aptoide")
-                || label.contains("музыка") || label.contains("music") || label.contains("файлы")
-                || label.contains("проводник") || label.contains("file manager") || label.contains("browser")
-                || label.contains("браузер") || label.contains("player") || label.contains("плеер")
-                || label.contains("live tv") || label.contains("прямой эфир")
-                || label.contains("display sink");
+        return PackageRoles.utility(pkg, entry.label);
     }
 
     private boolean isMediaApp(AppCatalog.Entry entry) {
-        String pkg = entry.component.getPackageName().toLowerCase(java.util.Locale.ROOT);
-        String label = entry.label.toLowerCase(java.util.Locale.ROOT);
-        return pkg.contains("youtube") || pkg.contains("lamp") || pkg.contains("lamptv")
-                || pkg.contains("kinopoisk") || pkg.contains("ivi") || pkg.contains("okko")
-                || pkg.contains("wink") || pkg.contains("kion") || pkg.contains("premier")
-                || pkg.contains("start") || pkg.contains("more.tv") || pkg.contains("amediateka")
-                || pkg.contains("rutube") || pkg.contains("smotreshka") || pkg.contains("megogo")
-                || pkg.contains("ru.mts.mtstv") || pkg.contains("mts.tv")
-                || label.contains("youtube") || label.contains("лампа") || label.contains("кино")
-                || label.contains("ivi") || label.contains("окко") || label.contains("wink")
-                || label.contains("kion") || label.contains("премьер") || label.contains("start")
-                || label.contains("more.tv") || label.contains("amediateka") || label.contains("рутуб")
-                || label.contains("смотреш") || label.contains("megogo") || label.contains("мтс тв");
+        return PackageRoles.media(entry.component.getPackageName(), entry.label);
     }
 
     private boolean isDeviceSettings(AppCatalog.Entry entry) {
@@ -1013,14 +1008,18 @@ public final class HomeActivity extends Activity {
         }
         displacedPreview.setAlpha(1f);
         displacedDockTile.setAlpha(0f);
-        movingTile.setAlpha(0f);
-        animateDisplacedTile(movingTile, false);
+        if (movingTile != null && movingTile.isAttachedToWindow()) {
+            movingTile.setAlpha(0f);
+            animateDisplacedTile(movingTile, false);
+        } else {
+            displacedPreview.setAlpha(0f);
+        }
         shiftDockForReplacement();
     }
 
     private void returnDisplacedTile() {
         if (displacedPreview == null) return;
-        movingTile.setAlpha(.38f);
+        if (movingTile != null) movingTile.setAlpha(.38f);
         shiftDockForReplacement();
         animateDisplacedTile(displacedDockTile, true);
     }
@@ -1116,7 +1115,7 @@ public final class HomeActivity extends Activity {
             child.requestRectangleOnScreen(moveVisibleArea, true);
         }
         renderMoveTarget();
-        if (displacedPreview != null && movingTile.getAlpha() == 0f) returnDisplacedTile();
+        if (displacedPreview != null && (movingTile == null || movingTile.getAlpha() == 0f)) returnDisplacedTile();
     }
 
     private void revealMoveTarget() {
@@ -1201,9 +1200,12 @@ public final class HomeActivity extends Activity {
 
     private void openMoveActions() {
         if (!moveMode) return;
-        Tile original = movingTile;
+        AppCatalog.Entry entry = movingEntry;
         cancelMove();
-        if (original != null && original.isShown()) showTileActions(original);
+        grid.postOnAnimation(() -> {
+            Tile source = selectedTile();
+            if (source != null && source.entry == entry) showTileActions(source);
+        });
     }
 
     private void clearMoveMode() {
@@ -1325,14 +1327,37 @@ public final class HomeActivity extends Activity {
         scheduleShelfArtwork();
     }
 
+    private android.animation.ObjectAnimator wallpaperFade;
+
     private void updateBackdrop() {
         int color = topShelfPanel.getVisibility() == View.VISIBLE
                 ? (darkShelf ? DARK_BACKDROP : LIGHT_BACKDROP) : 0;
         if (backdropColor == color) return;
         backdropColor = color;
-        wallpaperView.setImageAlpha(color == 0 ? 255 : 0);
-        wallpaperView.setBackgroundColor(color);
-        rootView.setBackgroundColor(color == 0 ? 0xFF0A0D0F : color);
+        if (wallpaperFade != null) {
+            wallpaperFade.removeAllListeners();
+            wallpaperFade.cancel();
+        }
+        if (color != 0) wallpaperView.setBackgroundColor(color);
+        int targetAlpha = color == 0 ? 255 : 0;
+        if (initialHomeDrawn && wallpaperView.getImageAlpha() != targetAlpha) {
+            wallpaperFade = android.animation.ObjectAnimator.ofInt(wallpaperView, "imageAlpha", targetAlpha);
+            wallpaperFade.setDuration(220);
+            if (color != 0) {
+                wallpaperFade.addUpdateListener(animation ->
+                        topShelfPanel.setAlpha(1f - wallpaperView.getImageAlpha() / 255f));
+            }
+            wallpaperFade.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(android.animation.Animator animation) {
+                    topShelfPanel.setAlpha(1f);
+                    android.util.Log.i("QaryxHome", "Backdrop transition ended");
+                }
+            });
+            wallpaperFade.start();
+        } else {
+            wallpaperView.setImageAlpha(targetAlpha);
+            topShelfPanel.setAlpha(1f);
+        }
         int ink = shelfInk();
         brand.setTextColor(ink);
         statusControl.setBackground(statusBackground());
@@ -1353,7 +1378,8 @@ public final class HomeActivity extends Activity {
         final TextView fallback, heading, title;
         final ImageView poster;
         final Uri uri;
-        boolean requested;
+        final PosterRequest request = new PosterRequest();
+        Runnable retry;
 
         ShelfArtwork(View item, TextView fallback, TextView heading, TextView title, ImageView poster, Uri uri) {
             this.item = item;
@@ -1376,16 +1402,25 @@ public final class HomeActivity extends Activity {
         int start = topShelfScroll.getScrollX() - viewport / 3;
         int end = topShelfScroll.getScrollX() + viewport + viewport / 3;
         for (ShelfArtwork art : shelfArtwork) {
-            if (art.requested || art.item.getWidth() == 0
+            if (art.uri == null || art.item.getWidth() == 0
                     || art.item.getRight() < start || art.item.getLeft() > end) continue;
-            art.requested = true;
-            TopShelfImageLoader.load(this, art.uri, art.poster, art.fallback);
+            if (!art.request.begin(android.os.SystemClock.uptimeMillis())) continue;
+            TopShelfImageLoader.load(this, art.uri, art.poster, art.fallback, success -> {
+                if (art.request.finish(success, android.os.SystemClock.uptimeMillis())) {
+                    art.retry = this::scheduleShelfArtwork;
+                    topShelfScroll.postDelayed(art.retry, PosterRequest.RETRY_MS);
+                }
+            });
         }
     }
 
     private void cancelShelfArtwork() {
         topShelfScroll.removeCallbacks(loadShelfArtwork);
-        for (ShelfArtwork art : shelfArtwork) TopShelfImageLoader.cancel(art.poster);
+        for (ShelfArtwork art : shelfArtwork) {
+            if (art.retry != null) topShelfScroll.removeCallbacks(art.retry);
+            art.request.cancel();
+            TopShelfImageLoader.cancel(art.poster);
+        }
         shelfArtwork.clear();
     }
 
@@ -1645,14 +1680,6 @@ public final class HomeActivity extends Activity {
         if (dialog.getWindow() != null) dialog.getWindow().setLayout(
                 Math.min(rootView.getWidth() - dp(32), dp(40 + 136 * folderColumns)), -2);
         contents.requestFocus();
-        if (members.stream().anyMatch(member -> !member.artworkLoaded)) {
-            catalogWorker.execute(() -> {
-                for (AppCatalog.Entry member : members) member.loadArtwork(getPackageManager());
-                runOnUiThread(() -> {
-                    if (dialog.isShowing()) folderAdapter.notifyDataSetChanged();
-                });
-            });
-        }
     }
 
     private List<AppCatalog.Entry> folderMembers(AppFolders.Folder folder) {
@@ -1781,12 +1808,9 @@ public final class HomeActivity extends Activity {
     private void onGlassSetupFailure() {
         if (closed || glassFailed) return;
         glassFailed = true;
+        glassDrawn = false;
         dockGlass.setVisibility(View.GONE);
         dock.setBackground(simpleDockBackground());
-        if (scrollFrameInFlight) {
-            scrollFrameInFlight = false;
-            applyScrollFrame();
-        }
         if (controlCenter != null) {
             controlCenter.dismiss();
             controlCenter = null;
@@ -2081,7 +2105,8 @@ public final class HomeActivity extends Activity {
     private void scrollLibraryRow(int position) {
         android.graphics.Rect bounds = new android.graphics.Rect();
         homeScroll.offsetDescendantRectToMyCoords(grid, bounds);
-        int rowTop = bounds.top + (position / columns) * (libraryRowHeight() + grid.getVerticalSpacing());
+        int rowTop = bounds.top + Math.min((position / columns) * (libraryRowHeight() + grid.getVerticalSpacing()),
+                Math.max(0, grid.getHeight() - libraryRowHeight()));
         scrollHomeTo(rowTop + libraryRowHeight() + dp(22) - homeScroll.getHeight());
     }
 
@@ -2093,7 +2118,7 @@ public final class HomeActivity extends Activity {
             if (homeScrollTarget == target) return;
             homeScrollMotion.cancel();
         }
-        if (homeScroll.getScrollY() == target && !scrollFrameInFlight) return;
+        if (homeScroll.getScrollY() == target) return;
         homeScrollTarget = target;
         if (moveMode) {
             homeScroll.scrollTo(0, target);
@@ -2104,31 +2129,11 @@ public final class HomeActivity extends Activity {
             homeScrollMotion.setDuration(155);
             homeScrollMotion.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
             homeScrollMotion.addUpdateListener(animation -> {
-                desiredScrollY = (Integer) animation.getAnimatedValue();
-                applyScrollFrame();
+                if (isStarted && !closed) homeScroll.scrollTo(0, (Integer) animation.getAnimatedValue());
             });
         }
         homeScrollMotion.setIntValues(homeScroll.getScrollY(), target);
         homeScrollMotion.start();
-    }
-
-    private void applyScrollFrame() {
-        if (scrollFrameInFlight || closed || !isStarted || homeScroll.getScrollY() == desiredScrollY) return;
-        if (glassFailed || !glassDrawn || dockGlass == null || !dockGlass.isAvailable()) {
-            homeScroll.scrollTo(0, desiredScrollY);
-            return;
-        }
-        int next = desiredScrollY;
-        android.graphics.Rect area = dockArea();
-        area.offset(0, homeScroll.getScrollY() - next);
-        int generation = scrollGeneration;
-        scrollFrameInFlight = true;
-        glassRenderer.setDockBounds(rootView.getWidth(), rootView.getHeight(), area, () -> {
-            if (generation != scrollGeneration || closed) return;
-            homeScroll.scrollTo(0, next);
-            scrollFrameInFlight = false;
-            applyScrollFrame();
-        });
     }
 
     private int libraryRowHeight() {
@@ -2140,6 +2145,7 @@ public final class HomeActivity extends Activity {
         int rows = (libraryApps.size() + columns - 1) / columns;
         int contentHeight = rows == 0 ? libraryViewportHeight
                 : rows * libraryRowHeight() + (rows - 1) * grid.getVerticalSpacing();
+        contentHeight = Math.min(contentHeight, libraryViewportHeight);
         ViewGroup.LayoutParams params = gridContent.getLayoutParams();
         if (params != null && params.height != contentHeight) {
             params.height = contentHeight;
@@ -2176,12 +2182,14 @@ public final class HomeActivity extends Activity {
         closed = true;
         cancelShelfArtwork();
         if (homeScrollMotion != null) homeScrollMotion.cancel();
+        if (wallpaperFade != null) wallpaperFade.cancel();
         stopObservingTopShelfProvider();
         mainHandler.removeCallbacks(beginMovePress);
         if (moveMode) clearMoveMode();
         unregisterReceiver(packageChanges);
         grid.removeCallbacks(refresh);
         catalogWorker.shutdownNow();
+        artworkWorker.shutdownNow();
         topShelfWorker.shutdownNow();
         if (glassRenderer != null) glassRenderer.release();
         super.onDestroy();
@@ -2194,7 +2202,13 @@ public final class HomeActivity extends Activity {
 
         @Override public View getView(int position, View recycled, ViewGroup parent) {
             Tile tile = recycled instanceof Tile ? (Tile) recycled : new Tile(false);
-            tile.bind(getItem(position));
+            AppCatalog.Entry item = getItem(position);
+            if (moveMode && !movingFromDock) {
+                if (item == movingEntry) movingTile = tile;
+                else if (tile == movingTile) movingTile = null;
+            }
+            tile.setAlpha(moveMode && item == movingEntry ? (isReplacingDockTile() ? 0f : .38f) : 1f);
+            tile.bind(item);
             return tile;
         }
     }
@@ -2280,7 +2294,11 @@ public final class HomeActivity extends Activity {
             bind(item, shelfTile ? null : folderTiles.get(item.key));
         }
 
+        AppFolders.Folder boundGroup;
+
         void bind(AppCatalog.Entry item, AppFolders.Folder folder) {
+            boundGroup = folder;
+            if (folder == null) requestArtwork(item, this);
             boolean favorite = isFavorite(item);
             boolean artworkLoaded = item.artworkLoaded;
             if (entry == item && boundFavorite == favorite && boundArtworkLoaded == artworkLoaded
@@ -2293,7 +2311,10 @@ public final class HomeActivity extends Activity {
             folderIcons.clear();
             centeredIcon = null;
             if (folder != null) {
+                int requested = 0;
                 for (AppCatalog.Entry member : folderMembers(folder)) {
+                    if (requested++ == 4) break;
+                    requestArtwork(member, this);
                     Drawable icon = copyDrawable(member.icon);
                     if (icon != null) folderIcons.add(icon);
                     if (folderIcons.size() == 4) break;
@@ -2311,7 +2332,7 @@ public final class HomeActivity extends Activity {
             Drawable icon = banner == null ? copyDrawable(item.icon) : null;
             if (television) {
                 centeredIcon = icon;
-                setText("");
+                setText(icon == null && banner == null ? title : "");
                 setCompoundDrawables(null, null, null, null);
             } else {
                 setText(banner == null ? title : "");

@@ -21,7 +21,7 @@ final class AppCatalog {
         final boolean tv;
         android.graphics.drawable.Drawable icon;
         android.graphics.drawable.Drawable banner;
-        volatile boolean artworkLoaded;
+        boolean artworkLoaded;
 
         Entry(PackageManager pm, ResolveInfo info, boolean tv) {
             this.info = info;
@@ -32,13 +32,6 @@ final class AppCatalog {
             label = name == null || name.length() == 0 ? component.getPackageName() : name.toString();
         }
 
-        // Catalog worker only; publish both drawables before notifying the adapter.
-        void loadArtwork(PackageManager pm) {
-            if (artworkLoaded) return;
-            icon = info.loadIcon(pm);
-            banner = info.activityInfo.loadBanner(pm);
-            artworkLoaded = true;
-        }
     }
 
     static List<Entry> load(PackageManager pm, String ownPackage, boolean television,

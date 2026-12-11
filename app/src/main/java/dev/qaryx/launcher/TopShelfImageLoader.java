@@ -40,10 +40,14 @@ final class TopShelfImageLoader {
     private static final Map<String, Request> WAITING = new HashMap<>();
 
     private static final class Target {
+        final String key;
         final WeakReference<ImageView> image;
         final WeakReference<View> fallback;
+        final java.util.function.Consumer<Boolean> completion;
 
-        Target(ImageView image, View fallback) {
+        Target(String key, ImageView image, View fallback, java.util.function.Consumer<Boolean> completion) {
+            this.key = key;
+            this.completion = completion;
             this.image = new WeakReference<>(image);
             this.fallback = new WeakReference<>(fallback);
         }
@@ -53,16 +57,26 @@ final class TopShelfImageLoader {
         final Context context;
         final Uri uri;
         final String key;
+        final java.util.function.BiFunction<Context, Uri, Bitmap> reader;
         final List<Target> targets = new ArrayList<>();
 
-        Request(Context context, Uri uri) {
+        Request(Context context, Uri uri, java.util.function.BiFunction<Context, Uri, Bitmap> reader) {
             this.context = context.getApplicationContext();
             this.uri = uri;
+            this.reader = reader;
             this.key = uri.toString();
         }
 
+        private Bitmap readBitmap() {
+            try {
+                return reader.apply(context, uri);
+            } catch (RuntimeException unavailable) {
+                return null;
+            }
+        }
+
         @Override public void run() {
-            Bitmap bitmap = decode(context, uri);
+            Bitmap bitmap = readBitmap();
             if (bitmap != null) bitmap.prepareToDraw();
             List<Target> completed;
             synchronized (WAITING) {
@@ -73,8 +87,9 @@ final class TopShelfImageLoader {
             MAIN.post(() -> {
                 for (Target target : completed) {
                     ImageView image = target.image.get();
-                    if (image != null && key.equals(image.getTag())) {
+                    if (image != null && target == image.getTag()) {
                         display(image, target.fallback.get(), bitmap, bitmap != null);
+                        target.completion.accept(bitmap != null);
                     }
                 }
             });
@@ -83,39 +98,49 @@ final class TopShelfImageLoader {
 
     private TopShelfImageLoader() { }
 
-    static void load(Context context, Uri uri, ImageView image, View fallback) {
+    static void load(Context context, Uri uri, ImageView image, View fallback, java.util.function.Consumer<Boolean> completion) {
+        load(context, uri, image, fallback, completion, TopShelfImageLoader::decode);
+    }
+
+    static void load(Context context, Uri uri, ImageView image, View fallback,
+                     java.util.function.Consumer<Boolean> completion,
+                     java.util.function.BiFunction<Context, Uri, Bitmap> reader) {
+        cancel(image);
         if (uri == null) {
             fallback.setVisibility(View.VISIBLE);
             return;
         }
         String key = uri.toString();
-        image.setTag(key);
+        Target target = new Target(key, image, fallback, completion);
+        image.setTag(target);
         synchronized (WAITING) {
             Bitmap cached = CACHE.get(key);
             if (cached != null) {
                 display(image, fallback, cached, false);
+                completion.accept(true);
                 return;
             }
             Request request = WAITING.get(key);
             if (request != null) {
-                request.targets.add(new Target(image, fallback));
+                request.targets.add(target);
                 return;
             }
-            request = new Request(context, uri);
-            request.targets.add(new Target(image, fallback));
+            request = new Request(context, uri, reader);
+            request.targets.add(target);
             WAITING.put(key, request);
             try {
                 WORKER.execute(request);
             } catch (RejectedExecutionException fullQueue) {
                 WAITING.remove(key);
                 display(image, fallback, null, false);
+                completion.accept(false);
             }
         }
     }
 
     static void cancel(ImageView image) {
-        Object key = image.getTag();
-        if (key == null) return;
+        if (!(image.getTag() instanceof Target)) return;
+        String key = ((Target) image.getTag()).key;
         image.setTag(null);
         image.animate().cancel();
         synchronized (WAITING) {
