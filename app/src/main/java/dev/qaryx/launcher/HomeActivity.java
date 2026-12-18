@@ -151,7 +151,11 @@ public final class HomeActivity extends Activity {
     private TextView moveHint;
     private PreviewTitle heroTitle;
     private LinearLayout topShelfPanel;
-    private final List<ShelfArtwork> shelfArtwork = new ArrayList<>();
+    private static final int WARM_SHELVES = 2;
+    private final List<ShelfRow> shelfRows = new ArrayList<>();
+    private ShelfRow activeRow;
+    private final Runnable warmShelf = this::prepareNextCard;
+    private ShelfArtwork pendingPrefetch;
     private HorizontalScrollView topShelfScroll;
     private int topShelfArtMaxHeight;
     private int backdropColor;
@@ -357,6 +361,7 @@ public final class HomeActivity extends Activity {
                 }
                 topShelfCache.clear();
                 topShelfCache.putAll(result);
+                scheduleWarmup();
                 Tile selected = selectedTile();
                 if (selected != null && selected.shelfTile) {
                     showPreview(selected.entry);
@@ -469,6 +474,9 @@ public final class HomeActivity extends Activity {
         topShelfCardGap = dp(wide ? config.screenWidthDp * .014f : 10);
         topShelfPanel = new LinearLayout(this);
         topShelfPanel.setOrientation(LinearLayout.VERTICAL);
+        // Heading, poster and caption occupy separate bands. Avoid a full-width
+        // offscreen layer just to fade this row over the wallpaper.
+        topShelfPanel.forceHasOverlappingRendering(false);
         topShelfPanel.setVisibility(View.GONE);
         topShelfScroll = new HorizontalScrollView(this);
         topShelfScroll.setHorizontalScrollBarEnabled(false);
@@ -479,11 +487,6 @@ public final class HomeActivity extends Activity {
         topShelfPanel.addView(topShelfScroll, new LinearLayout.LayoutParams(-1, -2));
 
         topShelfCards = new LinearLayout(this);
-        topShelfCards.setOrientation(LinearLayout.HORIZONTAL);
-        topShelfCards.setClipChildren(false);
-        topShelfCards.addOnLayoutChangeListener((view, left, topEdge, right, bottom,
-                                                oldLeft, oldTop, oldRight, oldBottom) ->
-                scheduleShelfArtwork());
         topShelfScroll.addView(topShelfCards, new FrameLayout.LayoutParams(-2, -2));
         FrameLayout.LayoutParams shelfLayout = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL);
         hero.addView(copy, matchFrame());
@@ -593,6 +596,14 @@ public final class HomeActivity extends Activity {
                 left + dockHost.getWidth(), top + dockHost.getHeight());
     }
 
+    // Bluetooth remotes can disappear and reappear during wake. The layout
+    // does not depend on hardware keyboard presence or visibility.
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        android.util.Log.i("QaryxHome", "Input configuration " + System.identityHashCode(this)
+                + " keyboard=" + config.keyboard + " hidden=" + config.hardKeyboardHidden);
+    }
+
     @Override protected void onStart() {
         super.onStart();
         android.util.Log.i("QaryxHome", "Activity started " + System.identityHashCode(this));
@@ -601,6 +612,8 @@ public final class HomeActivity extends Activity {
         darkShelf = preferences.getBoolean(DARK_SHELF, true);
         if (preview != null) showPreview(preview);
         scheduleShelfArtwork();
+        scheduleWarmup();
+        if (glassRenderer != null) glassRenderer.redrawRetainedDock(dockGlass);
         if (initialHomeDrawn) startTopShelf();
         attachGlassIfReady();
     }
@@ -644,6 +657,7 @@ public final class HomeActivity extends Activity {
     @Override protected void onStop() {
         android.util.Log.i("QaryxHome", "Activity stopped " + System.identityHashCode(this));
         isStarted = false;
+        rootView.removeCallbacks(warmShelf);
         if (glassRenderer != null) glassRenderer.cancelDockFrame();
         lastTopShelfLoadAt = 0;
         if (homeScrollMotion != null) homeScrollMotion.cancel();
@@ -1277,6 +1291,137 @@ public final class HomeActivity extends Activity {
         hero.setContentDescription(entry == null ? null : entry.label);
     }
 
+    // Keep only the first screen of inactive rows. A shelf keeps its identity
+    // across provider refreshes only when all displayed content is unchanged.
+    private final class ShelfRow {
+        final TopShelfRepository.Shelf shelf;
+        final TopShelfMode mode = topShelfMode;
+        final LinearLayout cards = new LinearLayout(HomeActivity.this);
+        final List<ShelfArtwork> artwork = new ArrayList<>();
+        final List<TopShelfRepository.Section> sections = new ArrayList<>();
+        final int artHeight;
+        int count, sectionIndex, cardIndex, width, firstScreen;
+
+        ShelfRow(TopShelfRepository.Shelf shelf) {
+            this.shelf = shelf;
+            cards.setClipChildren(false);
+            for (TopShelfRepository.Section section : shelf.sections) {
+                if (!mode.includes(section) || section.cards.isEmpty()) continue;
+                sections.add(section);
+                count += section.cards.size();
+            }
+            artHeight = Math.round(topShelfArtMaxHeight * (count >= 7 ? .80f : count >= 4 ? .90f : 1f));
+            cards.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                if (activeRow == this) scheduleShelfArtwork();
+            });
+        }
+
+        boolean needsFirstScreen() {
+            return artwork.size() < count && width < gridViewportWidth;
+        }
+
+        void append() {
+            TopShelfRepository.Section section = sections.get(sectionIndex);
+            TopShelfRepository.Card card = section.cards.get(cardIndex);
+            String heading = "";
+            int headingWidth = 0;
+            if (cardIndex == 0) {
+                heading = section.watchNext ? getString(R.string.shelf_continue)
+                        : section.title.isEmpty() ? getString(R.string.shelf_recommendations) : section.title;
+                for (TopShelfRepository.Card member : section.cards) {
+                    headingWidth += Math.round(artHeight * member.artRatio) + topShelfCardGap;
+                }
+                headingWidth = Math.min(gridViewportWidth, headingWidth - topShelfCardGap);
+            }
+            addShelfCard(this, card, heading, headingWidth, artHeight);
+            width += Math.round(artHeight * card.artRatio) + topShelfCardGap;
+            if (++cardIndex == section.cards.size()) {
+                cardIndex = 0;
+                sectionIndex++;
+            }
+            if (firstScreen == 0 && !needsFirstScreen()) firstScreen = artwork.size();
+        }
+
+        void trim(int keep) {
+            while (artwork.size() > keep) {
+                ShelfArtwork art = artwork.remove(artwork.size() - 1);
+                if (art.retry != null) topShelfScroll.removeCallbacks(art.retry);
+                if (pendingPrefetch == art) pendingPrefetch = null;
+                art.request.cancel();
+                TopShelfImageLoader.cancel(art.poster);
+                cards.removeView(art.item);
+                width -= art.item.getLayoutParams().width + topShelfCardGap;
+                if (cardIndex == 0) cardIndex = sections.get(--sectionIndex).cards.size();
+                cardIndex--;
+            }
+        }
+    }
+
+    private ShelfRow rowFor(TopShelfRepository.Shelf shelf) {
+        for (ShelfRow row : shelfRows) {
+            if (row.shelf == shelf && row.mode == topShelfMode) return row;
+        }
+        ShelfRow row = new ShelfRow(shelf);
+        if (row.count > 0) {
+            if (shelfRows.size() >= WARM_SHELVES + 1) {
+                ShelfRow oldest = shelfRows.remove(shelfRows.get(0) == activeRow ? 1 : 0);
+                oldest.trim(0);
+            }
+            shelfRows.add(row);
+        }
+        return row;
+    }
+
+    private void scheduleWarmup() {
+        rootView.removeCallbacks(warmShelf);
+        if (isStarted && !closed) rootView.postOnAnimation(warmShelf);
+    }
+
+    private void attachRow(ShelfRow row) {
+        if (row == activeRow) return;
+        topShelfScroll.removeView(topShelfCards);
+        if (activeRow != null) activeRow.trim(activeRow.firstScreen);
+        activeRow = row;
+        topShelfCards = row.cards;
+        topShelfScroll.addView(topShelfCards, new FrameLayout.LayoutParams(-2, -2));
+    }
+
+    private void prepareNextCard() {
+        if (!isStarted || closed || gridViewportWidth <= 0) return;
+        int candidates = 0;
+        ShelfArtwork nextPoster = null;
+        for (Tile tile : shortcuts) {
+            String pkg = tile.entry.component.getPackageName();
+            TopShelfRepository.Shelf shelf = topShelfCache.get(pkg);
+            if (shelf == null || pkg.contains("youtube") || shelf == renderedTopShelf) continue;
+            if (++candidates > WARM_SHELVES) break;
+            ShelfRow row = rowFor(shelf);
+            if (row.needsFirstScreen()) {
+                row.append();
+                View item = row.artwork.get(row.artwork.size() - 1).item;
+                item.measure(View.MeasureSpec.makeMeasureSpec(item.getLayoutParams().width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                scheduleWarmup();
+                return;
+            }
+            if (row.count == 0) continue;
+            // Keep the hidden row measured so entering it only changes visibility.
+            if (renderedTopShelf == null && (activeRow == null || activeRow.count == 0
+                    || activeRow.mode != topShelfMode || !topShelfCache.containsValue(activeRow.shelf))) {
+                topShelfPanel.setVisibility(View.INVISIBLE);
+                attachRow(row);
+            }
+            if (pendingPrefetch != null || nextPoster != null) continue;
+            for (ShelfArtwork art : row.artwork) {
+                if (art.uri != null && art.request.canBegin(android.os.SystemClock.uptimeMillis())) {
+                    nextPoster = art;
+                    break;
+                }
+            }
+        }
+        if (nextPoster != null) loadPoster(nextPoster, true);
+    }
+
     private void renderTopShelfCards(TopShelfRepository.Shelf shelf) {
         if (renderedTopShelf == shelf && renderedTopShelfMode == topShelfMode) {
             updateBackdrop();
@@ -1286,45 +1431,27 @@ public final class HomeActivity extends Activity {
         int focusedCard = hadFocus ? topShelfCards.indexOfChild(getCurrentFocus()) : -1;
         renderedTopShelf = shelf;
         renderedTopShelfMode = topShelfMode;
-        cancelShelfArtwork();
-        topShelfCards.removeAllViews();
+        topShelfScroll.removeCallbacks(loadShelfArtwork);
         topShelfScroll.scrollTo(0, 0);
-        List<TopShelfRepository.Section> sections = new ArrayList<>();
-        int count = 0;
+        if (shelf == null && activeRow != null) {
+            activeRow.trim(activeRow.firstScreen);
+        }
         if (shelf != null) {
-            for (TopShelfRepository.Section section : shelf.sections) {
-                if (!topShelfMode.includes(section) || section.cards.isEmpty()) continue;
-                sections.add(section);
-                count += section.cards.size();
-            }
+            ShelfRow row = rowFor(shelf);
+            while (row.needsFirstScreen() || (row.artwork.size() <= focusedCard
+                    && row.artwork.size() < row.count)) row.append();
+            attachRow(row);
         }
-        topShelfPanel.setVisibility(count == 0 ? View.GONE : View.VISIBLE);
-        heroTitle.setVisibility(count == 0 ? View.VISIBLE : View.GONE);
+        boolean emptyRow = shelf == null || activeRow.count == 0;
+        topShelfPanel.setVisibility(emptyRow ? View.INVISIBLE : View.VISIBLE);
+        heroTitle.setVisibility(emptyRow ? View.VISIBLE : View.INVISIBLE);
         updateBackdrop();
-        if (count == 0) {
-            if (hadFocus) returnFocusToTopShelfOrigin();
-            return;
-        }
-
-        // Retain every poster's aspect ratio. Leave more space to browse when the shelf is long.
-        int artHeight = Math.round(topShelfArtMaxHeight * (count >= 7 ? .80f : count >= 4 ? .90f : 1f));
-        for (TopShelfRepository.Section section : sections) {
-            int headingWidth = 0;
-            for (TopShelfRepository.Card card : section.cards) {
-                headingWidth += Math.round(artHeight * card.artRatio) + topShelfCardGap;
-            }
-            headingWidth = Math.min(gridViewportWidth, headingWidth - topShelfCardGap);
-            String name = section.watchNext ? getString(R.string.shelf_continue)
-                    : section.title.isEmpty() ? getString(R.string.shelf_recommendations) : section.title;
-            for (int i = 0; i < section.cards.size(); i++) {
-                addShelfCard(section.cards.get(i), i == 0 ? name : "", headingWidth, artHeight);
-            }
-        }
         if (hadFocus) {
-            int restore = Math.max(0, Math.min(focusedCard, topShelfCards.getChildCount() - 1));
-            topShelfCards.getChildAt(restore).requestFocus();
+            if (emptyRow) returnFocusToTopShelfOrigin();
+            else topShelfCards.getChildAt(Math.max(0, Math.min(focusedCard, activeRow.count - 1))).requestFocus();
         }
         scheduleShelfArtwork();
+        scheduleWarmup();
     }
 
     private android.animation.ObjectAnimator wallpaperFade;
@@ -1361,10 +1488,12 @@ public final class HomeActivity extends Activity {
         int ink = shelfInk();
         brand.setTextColor(ink);
         statusControl.setBackground(statusBackground());
-        for (ShelfArtwork art : shelfArtwork) {
-            if (art.heading != null) art.heading.setTextColor(ink);
-            art.fallback.setTextColor(ink);
-            art.title.setTextColor(ink);
+        for (ShelfRow row : shelfRows) {
+            for (ShelfArtwork art : row.artwork) {
+                if (art.heading != null) art.heading.setTextColor(ink);
+                art.fallback.setTextColor(ink);
+                art.title.setTextColor(ink);
+            }
         }
         if (glassRenderer != null) glassRenderer.setBackdropColor(color);
     }
@@ -1397,34 +1526,44 @@ public final class HomeActivity extends Activity {
     }
 
     private void loadVisibleShelfArtwork() {
-        if (!isStarted || !topShelfPanel.isShown() || topShelfScroll.getWidth() == 0) return;
+        if (activeRow == null || !isStarted || !topShelfPanel.isShown() || topShelfScroll.getWidth() == 0) return;
         int viewport = topShelfScroll.getWidth();
         int start = topShelfScroll.getScrollX() - viewport / 3;
         int end = topShelfScroll.getScrollX() + viewport + viewport / 3;
-        for (ShelfArtwork art : shelfArtwork) {
+        if ((topShelfScroll.getScrollX() > 0 || topShelfCards.hasFocus())
+                && activeRow.width < end && activeRow.artwork.size() < activeRow.count) {
+            activeRow.append();
+        }
+        for (ShelfArtwork art : activeRow.artwork) {
             if (art.uri == null || art.item.getWidth() == 0
                     || art.item.getRight() < start || art.item.getLeft() > end) continue;
-            if (!art.request.begin(android.os.SystemClock.uptimeMillis())) continue;
-            TopShelfImageLoader.load(this, art.uri, art.poster, art.fallback, success -> {
-                if (art.request.finish(success, android.os.SystemClock.uptimeMillis())) {
-                    art.retry = this::scheduleShelfArtwork;
-                    topShelfScroll.postDelayed(art.retry, PosterRequest.RETRY_MS);
-                }
-            });
+            loadPoster(art, false);
         }
+    }
+
+    private void loadPoster(ShelfArtwork art, boolean speculative) {
+        if (!art.request.begin(android.os.SystemClock.uptimeMillis())) return;
+        if (speculative) pendingPrefetch = art;
+        TopShelfImageLoader.load(this, art.uri, art.poster, art.fallback, success -> {
+            if (pendingPrefetch == art) {
+                pendingPrefetch = null;
+                scheduleWarmup();
+            }
+            if (art.request.finish(success, android.os.SystemClock.uptimeMillis()) && isStarted) {
+                art.retry = this::scheduleShelfArtwork;
+                topShelfScroll.postDelayed(art.retry, PosterRequest.RETRY_MS);
+            }
+        });
     }
 
     private void cancelShelfArtwork() {
+        rootView.removeCallbacks(warmShelf);
         topShelfScroll.removeCallbacks(loadShelfArtwork);
-        for (ShelfArtwork art : shelfArtwork) {
-            if (art.retry != null) topShelfScroll.removeCallbacks(art.retry);
-            art.request.cancel();
-            TopShelfImageLoader.cancel(art.poster);
-        }
-        shelfArtwork.clear();
+        for (ShelfRow row : shelfRows) row.trim(0);
+        shelfRows.clear();
     }
 
-    private void addShelfCard(TopShelfRepository.Card card, String heading, int headingWidth, int artHeight) {
+    private void addShelfCard(ShelfRow row, TopShelfRepository.Card card, String heading, int headingWidth, int artHeight) {
         LinearLayout item = new LinearLayout(this);
         item.setOrientation(LinearLayout.VERTICAL);
         item.setClipChildren(false);
@@ -1449,7 +1588,7 @@ public final class HomeActivity extends Activity {
         TextView fallback = label(15, INK, true);
         fallback.setText(card.title);
         fallback.setTextColor(shelfInk());
-        fallback.setVisibility(View.INVISIBLE);
+        fallback.setVisibility(card.poster == null ? View.VISIBLE : View.INVISIBLE);
         fallback.setGravity(Gravity.CENTER);
         fallback.setPadding(dp(8), dp(8), dp(8), dp(8));
         art.addView(fallback, matchFrame());
@@ -1481,9 +1620,9 @@ public final class HomeActivity extends Activity {
         });
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 Math.round(artHeight * card.artRatio), -2);
-        if (topShelfCards.getChildCount() != 0) params.setMarginStart(topShelfCardGap);
-        topShelfCards.addView(item, params);
-        shelfArtwork.add(new ShelfArtwork(item, fallback, sectionTitle, title, poster, card.poster));
+        if (row.cards.getChildCount() != 0) params.setMarginStart(topShelfCardGap);
+        row.cards.addView(item, params);
+        row.artwork.add(new ShelfArtwork(item, fallback, sectionTitle, title, poster, card.poster));
     }
 
     private void returnFocusToTopShelfOrigin() {
@@ -1967,6 +2106,7 @@ public final class HomeActivity extends Activity {
                     && topShelfCards.getChildCount() > 0) {
                 topShelfOrigin = dockPosition;
                 topShelfCards.getChildAt(0).requestFocus();
+                scheduleShelfArtwork();
                 return true;
             }
             if (topShelfCards != null && topShelfCards.hasFocus()) {
@@ -1983,6 +2123,7 @@ public final class HomeActivity extends Activity {
                     int direction = key == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1;
                     if (topShelfCards.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL) direction = -direction;
                     int next = index + direction;
+                    if (next == topShelfCards.getChildCount() && next < activeRow.count) activeRow.append();
                     if (index >= 0 && next >= 0 && next < topShelfCards.getChildCount()) {
                         topShelfCards.getChildAt(next).requestFocus();
                     }

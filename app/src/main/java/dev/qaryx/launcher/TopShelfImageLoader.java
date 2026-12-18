@@ -76,6 +76,7 @@ final class TopShelfImageLoader {
         }
 
         @Override public void run() {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
             Bitmap bitmap = readBitmap();
             if (bitmap != null) bitmap.prepareToDraw();
             List<Target> completed;
@@ -88,7 +89,7 @@ final class TopShelfImageLoader {
                 for (Target target : completed) {
                     ImageView image = target.image.get();
                     if (image != null && target == image.getTag()) {
-                        display(image, target.fallback.get(), bitmap, bitmap != null);
+                        display(image, target.fallback.get(), bitmap, bitmap != null && image.isShown());
                         target.completion.accept(bitmap != null);
                     }
                 }

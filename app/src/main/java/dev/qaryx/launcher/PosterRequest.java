@@ -7,9 +7,12 @@ final class PosterRequest {
     private int attempts;
     private long retryAt;
 
+    boolean canBegin(long now) {
+        return (state == State.IDLE || state == State.FAILED) && attempts < 3 && now >= retryAt;
+    }
+
     boolean begin(long now) {
-        if (state != State.IDLE && state != State.FAILED) return false;
-        if (attempts >= 3 || now < retryAt) return false;
+        if (!canBegin(now)) return false;
         attempts++;
         state = State.LOADING;
         return true;

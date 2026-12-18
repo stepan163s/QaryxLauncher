@@ -170,6 +170,25 @@ public final class HomeChecks extends Instrumentation {
         Field mode = HomeActivity.class.getDeclaredField("topShelfMode");
         theme.setAccessible(true);
         mode.setAccessible(true);
+        TopShelfRepository.Shelf longRow = new TopShelfRepository.Shelf();
+        longRow.sections.add(new TopShelfRepository.Section("", java.util.Collections.nCopies(40, card), true));
+        AtomicBoolean reused = new AtomicBoolean();
+        runOnMainSync(() -> {
+            try {
+                mode.set(home, TopShelfMode.ALL);
+                render.invoke(home, longRow);
+                ViewGroup cards = (ViewGroup) field(home, "topShelfCards");
+                android.view.View first = cards.getChildAt(0);
+                int initial = cards.getChildCount();
+                render.invoke(home, (Object) null);
+                render.invoke(home, longRow);
+                ViewGroup restored = (ViewGroup) field(home, "topShelfCards");
+                reused.set(initial > 0 && initial < 40 && restored.getChildAt(0) == first);
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError(e);
+            }
+        });
+        require(reused.get(), "Returning to the dock rebuilt the first screen of posters");
         for (boolean dark : new boolean[]{true, false}) {
             for (TopShelfMode selected : TopShelfMode.values()) {
                 AtomicBoolean passed = new AtomicBoolean();

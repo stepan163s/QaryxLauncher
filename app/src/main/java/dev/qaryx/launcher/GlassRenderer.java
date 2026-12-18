@@ -223,6 +223,7 @@ final class GlassRenderer {
 
             @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {
                 if (readiness == null || texture != slot.activeTexture) return;
+                if (slot.updatedTexture == null) android.util.Log.i("QaryxGlass", "Dock buffer latched");
                 slot.updatedTexture = texture;
                 confirmDockBuffer(texture);
             }
@@ -246,6 +247,14 @@ final class GlassRenderer {
             return;
         }
         requestFrame(DOCK);
+    }
+
+    void redrawRetainedDock(TextureView view) {
+        // Wake can preserve the window and texture without preserving its visible buffer.
+        if (closed || failed || !view.isAvailable() || view.getSurfaceTexture() != dock.activeTexture) return;
+        dock.updatedTexture = null;
+        requestFrame(DOCK);
+        android.util.Log.i("QaryxGlass", "Redrawing retained dock");
     }
 
     void cancelDockFrame() {

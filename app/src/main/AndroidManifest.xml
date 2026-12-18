@@ -32,6 +32,7 @@
         android:theme="@style/LauncherTheme">
         <activity
             android:name=".HomeActivity"
+            android:configChanges="keyboard|keyboardHidden"
             android:theme="@style/HomeLauncherTheme"
             android:exported="true"
             android:launchMode="singleTask">
