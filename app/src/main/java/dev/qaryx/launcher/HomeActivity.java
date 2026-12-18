@@ -1717,6 +1717,10 @@ public final class HomeActivity extends Activity {
     }
 
     private void open(AppCatalog.Entry entry) {
+        if (isDeviceSettings(entry) && TvSettingsRoutes.useTvMenu(this)) {
+            showSettings();
+            return;
+        }
         Intent launch = Intent.makeMainActivity(entry.component)
                 .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         launch.removeCategory(Intent.CATEGORY_LAUNCHER);

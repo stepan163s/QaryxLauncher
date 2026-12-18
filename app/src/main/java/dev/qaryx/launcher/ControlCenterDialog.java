@@ -285,6 +285,9 @@ final class ControlCenterDialog {
     }
 
     private TextView controlTile(String text, int action, int height) {
+        boolean screensaver = action == 3 && TvSettingsRoutes.useTvMenu(activity)
+                && TvSettingsRoutes.available(activity, TvSettingsRoutes.timerPanel()) == null;
+        if (screensaver) text = activity.getString(R.string.page_screensaver);
         TextView item = button(text, action);
         item.setContentDescription(text.replace('\n', ' '));
         if (height > 0) item.setMinHeight(height);
@@ -298,24 +301,33 @@ final class ControlCenterDialog {
                 return;
             }
             dismiss();
+            boolean integrated = TvSettingsRoutes.useTvMenu(activity);
             switch (action) {
                 case -1:
                     showUnavailable(R.string.tv_power_remote);
                     break;
                 case 0:
-                    openWifi();
+                    if (integrated) listener.onOpenPage(SettingsActivity.NETWORK);
+                    else openWifi();
                     break;
                 case 1:
-                    openBluetooth();
+                    if (integrated) listener.onOpenPage(SettingsActivity.REMOTES);
+                    else openBluetooth();
                     break;
                 case 2: openVolume(); break;
                 case 3:
-                    showUnavailable(R.string.tv_sleep_timer_unavailable);
+                    if (screensaver) listener.onOpenPage(SettingsActivity.SCREENSAVER);
+                    else if (!TvSettingsRoutes.open(activity, TvSettingsRoutes.timerPanel())) {
+                        showUnavailable(R.string.tv_sleep_timer_unavailable);
+                    }
                     break;
                 case 5:
                     listener.onOpenPage(0);
                     break;
-                case 6: openSystemSettings(Settings.ACTION_SYNC_SETTINGS); break;
+                case 6:
+                    if (integrated) listener.onOpenPage(SettingsActivity.ACCOUNTS);
+                    else openSystemSettings(Settings.ACTION_SYNC_SETTINGS);
+                    break;
                 case 7: openSystemSettings(SearchManager.INTENT_ACTION_GLOBAL_SEARCH); break;
             }
         });

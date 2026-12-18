@@ -20,7 +20,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 
 public final class HomeChecks extends Instrumentation {
+    private boolean checkTvSettings;
+
     @Override public void onCreate(Bundle args) {
+        checkTvSettings = args != null && Boolean.parseBoolean(args.getString("tvSettings"));
         super.onCreate(args);
         start();
     }
@@ -28,6 +31,11 @@ public final class HomeChecks extends Instrumentation {
     @Override public void onStart() {
         Bundle report = new Bundle();
         try {
+            if (checkTvSettings) {
+                settingsPages(report);
+                finish(Activity.RESULT_OK, report);
+                return;
+            }
             posters();
             surface();
             shelfModes();
@@ -42,6 +50,44 @@ public final class HomeChecks extends Instrumentation {
             report.putString("stream", android.util.Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, report);
         }
+    }
+
+    // Exercise the ordinary APK on a TV image without granting privileged permissions.
+    private void settingsPages(Bundle report) {
+        StringBuilder result = new StringBuilder();
+        for (int page : new int[]{SettingsActivity.GENERAL, SettingsActivity.ACCOUNTS,
+                SettingsActivity.VIDEO_AUDIO, SettingsActivity.SCREENSAVER, SettingsActivity.REMOTES,
+                SettingsActivity.ACCESSIBILITY, SettingsActivity.APPS, SettingsActivity.NETWORK,
+                SettingsActivity.SYSTEM}) {
+            Intent intent = new Intent(getTargetContext(), SettingsActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(SettingsActivity.EXTRA_PAGE, page);
+            SettingsActivity screen = (SettingsActivity) startActivitySync(intent);
+            waitForIdleSync();
+            try {
+                require(TvSettingsRoutes.useTvMenu(screen), "TV not detected");
+                java.util.List<SettingsActivity.SettingRow> rows = new java.util.ArrayList<>();
+                runOnMainSync(() -> new TvControls(screen).populate(page, rows));
+                require(rows.stream().anyMatch(row -> row.control != null), "No action on page " + page);
+                result.append("\n").append(page);
+                for (SettingsActivity.SettingRow row : rows) {
+                    if (row.control == null) continue;
+                    if (page != SettingsActivity.APPS) result.append(" / ").append(row.label);
+                    for (int blocked : new int[]{R.string.tv_backlight, R.string.tv_brightness,
+                            R.string.tv_cec, R.string.tv_auto_time, R.string.tv_high_contrast}) {
+                        require(!row.label.equals(screen.getString(blocked)), "Unexpected control " + row.label);
+                    }
+                }
+                Intent system = TvSettingsRoutes.available(screen, new Intent(android.provider.Settings.ACTION_SETTINGS));
+                require(system != null && !system.getComponent().getPackageName().equals(screen.getPackageName()),
+                        "Missing external settings route");
+                require(TvSettingsRoutes.available(screen, new Intent("dev.qaryx.MISSING_PANEL")) == null,
+                        "Nonexistent panel was exposed");
+            } finally {
+                runOnMainSync(screen::finish);
+                waitForIdleSync();
+            }
+        }
+        report.putString("stream", result.toString());
     }
 
     private static void require(boolean passed, String message) {

@@ -30,15 +30,15 @@ public final class SettingsActivity extends Activity {
     static final String EXTRA_PAGE = "page";
 
     private static final int SETTINGS = 0;
-    private static final int GENERAL = 1;
-    private static final int ACCOUNTS = 2;
-    private static final int VIDEO_AUDIO = 3;
-    private static final int SCREENSAVER = 4;
-    private static final int REMOTES = 7;
+    static final int GENERAL = 1;
+    static final int ACCOUNTS = 2;
+    static final int VIDEO_AUDIO = 3;
+    static final int SCREENSAVER = 4;
+    static final int REMOTES = 7;
     static final int ACCESSIBILITY = 8;
-    private static final int APPS = 9;
+    static final int APPS = 9;
     static final int NETWORK = 10;
-    private static final int SYSTEM = 11;
+    static final int SYSTEM = 11;
     private static final int BRIGHTNESS = 22;
     private static final int TOP_SHELF_MODE = 23;
     private static final int TOP_SHELF_REFRESH = 24;
@@ -57,6 +57,11 @@ public final class SettingsActivity extends Activity {
 
     private final ArrayDeque<Integer> history = new ArrayDeque<>();
     private final Map<Integer, Integer> focusedRows = new HashMap<>();
+    private static final int OPTIONS = 25;
+    private List<SettingRow> options;
+    private String optionsTitle;
+    private TvControls tv;
+    private boolean refreshOnReturn;
     private int page;
     private LinearLayout standardRoot;
     private LinearLayout standardRows;
@@ -73,9 +78,13 @@ public final class SettingsActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        page = getIntent().getIntExtra(EXTRA_PAGE, SETTINGS);
+        if (TvSettingsRoutes.useTvMenu(this)) tv = new TvControls(this);
+        // Only internal navigation accepts a page. The exported alias opens the root.
+        page = getComponentName().getClassName().equals(SettingsActivity.class.getName())
+                ? getIntent().getIntExtra(EXTRA_PAGE, SETTINGS) : SETTINGS;
         if (state != null) {
             page = state.getInt("page", page);
+            if (page == OPTIONS) page = SETTINGS;
             brightnessEditing = state.getBoolean("brightnessEditing");
             pendingBrightnessSave = state.getBoolean("pendingBrightnessSave");
             brightnessInitialPercent = state.getInt("brightnessInitialPercent");
@@ -88,9 +97,30 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (Settings.ACTION_SETTINGS.equals(intent.getAction())) {
+            history.clear();
+            page = SETTINGS;
+            render();
+        }
+    }
+
+    @Override protected void onPause() {
+        refreshOnReturn = tv != null;
+        super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (refreshOnReturn && !brightnessEditing) render();
+        refreshOnReturn = false;
+    }
+
     private void render() {
         if (standardRoot == null) createStandardPage();
-        standardTitle.setText(titleForPage());
+        if (page == OPTIONS) standardTitle.setText(optionsTitle);
+        else standardTitle.setText(titleForPage());
         standardDescription.setText(descriptionForPage());
         standardRows.removeAllViews();
         List<SettingRow> pageRows = rowsForPage();
@@ -195,6 +225,7 @@ public final class SettingsActivity extends Activity {
         row.addView(name, new LinearLayout.LayoutParams(0, -1, 1));
         TextView value = label(setting.value, 13, 0xFFAAAAAA, false);
         value.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+        value.setMaxWidth(dp(190));
         if (!setting.value.isEmpty()) row.addView(value, new LinearLayout.LayoutParams(-2, -1));
         if (setting.chevron) {
             TextView chevron = label("›", 27, 0xFFAAAAAA, false);
@@ -212,6 +243,10 @@ public final class SettingsActivity extends Activity {
         rowLayout.bottomMargin = dp(4);
         parent.addView(row, rowLayout);
 
+        if (setting.control != null) {
+            setting.control.bind(row, value);
+            return;
+        }
         if (setting.destination == BRIGHTNESS) brightnessPercent = value;
         if (setting.destination != -2) {
             row.setOnClickListener(view -> {
@@ -426,6 +461,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private List<SettingRow> rowsForPage() {
+        if (page == OPTIONS) return options;
         int array = arrayForPage();
         String[] encodedRows = getResources().getStringArray(array);
         List<SettingRow> rows = new ArrayList<>(encodedRows.length + 1);
@@ -433,6 +469,10 @@ public final class SettingsActivity extends Activity {
             TopShelfMode mode = TopShelfMode.read(getSharedPreferences("home", MODE_PRIVATE));
             rows.add(new SettingRow(getString(R.string.shelf_mode), getString(mode.label), TOP_SHELF_MODE, true, false));
             rows.add(new SettingRow(getString(R.string.shelf_refresh), "", TOP_SHELF_REFRESH, false, false));
+        }
+        if (tv != null && page != SETTINGS) {
+            tv.populate(page, rows);
+            return rows;
         }
         for (String encoded : encodedRows) {
             String[] parts = encoded.split("\\|", -1);
@@ -487,6 +527,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private int descriptionForPage() {
+        if (tv != null) return page == VIDEO_AUDIO ? R.string.tv_adjust_hint : R.string.settings_hint;
         switch (page) {
             case ACCOUNTS: return R.string.accounts_hint;
             case VIDEO_AUDIO: return R.string.video_audio_hint;
@@ -495,13 +536,20 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    void showOptions(String title, List<SettingRow> items, int selected) {
+        optionsTitle = title;
+        options = items;
+        focusedRows.put(OPTIONS, selected);
+        openPage(OPTIONS);
+    }
+
     private void openPage(int target) {
         history.push(page);
         page = target;
         render();
     }
 
-    private void goBack() {
+    void goBack() {
         if (history.isEmpty()) {
             finish();
             return;
@@ -517,7 +565,14 @@ public final class SettingsActivity extends Activity {
             }
 
             @Override public void onOpenPage(int target) {
-                openPage(target);
+                if (target == SETTINGS) {
+                    history.clear();
+                    page = SETTINGS;
+                    render();
+                } else if (target != page) {
+                    if (page == OPTIONS) goBack();
+                    if (page != target) openPage(target);
+                }
             }
 
 
@@ -615,7 +670,8 @@ public final class SettingsActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private static final class SettingRow {
+    static final class SettingRow {
+        final TvControls.Control control;
         final String label;
         final String value;
         final int destination;
@@ -623,6 +679,12 @@ public final class SettingsActivity extends Activity {
         final boolean header;
 
         SettingRow(String label, String value, int destination, boolean chevron, boolean header) {
+            this(label, value, destination, chevron, header, null);
+        }
+
+        SettingRow(String label, String value, int destination, boolean chevron, boolean header,
+                   TvControls.Control control) {
+            this.control = control;
             this.label = label;
             this.value = value;
             this.destination = destination;

@@ -7,12 +7,13 @@ android {
     compileSdk 34
 
     defaultConfig {
+        resValue "bool", "tv_integration", "false"
         applicationId 'dev.qaryx.launcher'
         testInstrumentationRunner 'dev.qaryx.launcher.HomeChecks'
         minSdk 26
         targetSdk 34
-        versionCode 3
-        versionName '1.0.2'
+        versionCode 4
+        versionName '1.1.0'
     }
 
     compileOptions {
@@ -21,6 +22,13 @@ android {
     }
 
     buildTypes {
+        tv {
+            initWith debug
+            resValue "bool", "tv_integration", "true"
+            debuggable false
+            matchingFallbacks = ['debug']
+        }
+
         release {
             minifyEnabled true
             shrinkResources true

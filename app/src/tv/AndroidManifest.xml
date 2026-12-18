@@ -1,0 +1,19 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <queries>
+        <intent><action android:name="android.service.dreams.DreamService" /></intent>
+    </queries>
+    <application>
+        <activity android:name=".SettingsActivity" android:launchMode="singleTop" />
+        <activity-alias android:name=".TvSettings" android:targetActivity=".SettingsActivity"
+            android:exported="true" android:label="@string/page_settings">
+            <intent-filter>
+                <action android:name="android.settings.SETTINGS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
+    </application>
+</manifest>
